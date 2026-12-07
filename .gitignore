@@ -1,0 +1,13 @@
+build/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.cubin
+*.ptx
+*.gguf
+qwen4_hot_experts.bin
+.vs/
+*.tmp
