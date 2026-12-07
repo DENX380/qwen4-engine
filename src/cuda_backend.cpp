@@ -45,6 +45,11 @@ struct CudaApi {
     CUresult (*cuModuleLoadData)(CUmodule*, const void*) = nullptr;
     CUresult (*cuModuleUnload)(CUmodule) = nullptr;
     CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+    CUresult (*cuFuncGetAttribute)(int*, int, CUfunction) = nullptr;
+    CUresult (*cuEventCreate)(CUevent*, unsigned int) = nullptr;
+    CUresult (*cuEventDestroy_v2)(CUevent) = nullptr;
+    CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
+    CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) = nullptr;
     CUresult (*cuLaunchKernel)(CUfunction,
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, unsigned int, unsigned int,
@@ -159,6 +164,11 @@ bool CudaBackend::init(const std::string& cache_dir) {
     ok &= load_sym(cu, "cuModuleLoadData", g_cu.cuModuleLoadData);
     ok &= load_sym(cu, "cuModuleUnload", g_cu.cuModuleUnload);
     ok &= load_sym(cu, "cuModuleGetFunction", g_cu.cuModuleGetFunction);
+    ok &= load_sym(cu, "cuFuncGetAttribute", g_cu.cuFuncGetAttribute);
+    ok &= load_sym(cu, "cuEventCreate", g_cu.cuEventCreate);
+    ok &= load_sym(cu, "cuEventDestroy_v2", g_cu.cuEventDestroy_v2);
+    ok &= load_sym(cu, "cuEventRecord", g_cu.cuEventRecord);
+    ok &= load_sym(cu, "cuEventElapsedTime", g_cu.cuEventElapsedTime);
     ok &= load_sym(cu, "cuLaunchKernel", g_cu.cuLaunchKernel);
     if (!ok) {
         std::fprintf(stderr, "Missing CUDA driver API symbol\n");
@@ -274,9 +284,13 @@ bool CudaBackend::compile_or_load_kernels(const std::string& cache_dir) {
         "matvec_q4k_q8k_kernel",
         "matvec_q4k_b1_kernel",
         "matvec_q4k_b2_kernel",
+        "matvec_q4k_b2_k64_kernel",
         "matvec_q6k_q8k_kernel",
         "matvec_q6k_b1_kernel",
+        "matvec_q6k_b1_indexed_kernel",
         "matvec_q6k_b2_kernel",
+        "matvec_q6k_b2_k64_kernel",
+        "matvec_f16_f32_kernel",
         "matvec_bf16_f32_kernel",
         "matvec_f32_f32_kernel",
         "hc_init_repeat_kernel",
@@ -284,6 +298,9 @@ bool CudaBackend::compile_or_load_kernels(const std::string& cache_dir) {
         "silu_prefix_quant_kernel",
         "hc_gate_mean_quant_kernel",
         "hc_combine_kernel",
+        "hc_combine_rmsnorm_quant_kernel",
+        "hc_combine_rmsnorm_quant_pcie_kernel",
+        "hc_silu_up_gate_mean_kernel",
         "ple_gate_norm_kernel",
         "ple_dilated_conv_add_kernel",
         "ple_conv_rollback_kernel",
@@ -300,10 +317,15 @@ bool CudaBackend::compile_or_load_kernels(const std::string& cache_dir) {
         "gqa_attn_gated_kernel",
         "moe_router_topk_signal_kernel",
         "moe_router_signal_only_kernel",
+        "gpu_moe_gu_b2_kernel",
+        "gpu_moe_dn_b2_q4k_kernel",
+        "gpu_moe_dn_b2_q6k_kernel",
         "gpu_moe_shexp_gate_up_silu_kernel",
         "gpu_moe_quant_active_kernel",
         "gpu_moe_shexp_down_kernel",
         "mtp_fuse_eh_kernel",
+        "argmax_f32_p1_kernel",
+        "argmax_f32_p2_kernel",
         "argmax_f32_kernel"
     };
 
@@ -327,6 +349,38 @@ void CudaBackend::shutdown() {
 
 void CudaBackend::query_mem_info(size_t& free_bytes, size_t& total_bytes) const {
     cu_check(g_cu.cuMemGetInfo_v2(&free_bytes, &total_bytes), "cuMemGetInfo_v2");
+}
+
+bool CudaBackend::query_physical_vram(size_t& free_bytes, size_t& total_bytes) const {
+    struct NvmlMemory {
+        uint64_t total;
+        uint64_t free;
+        uint64_t used;
+    };
+    using InitFn = int (*)();
+    using ShutFn = int (*)();
+    using HandleFn = int (*)(unsigned int, void**);
+    using MemFn = int (*)(void*, NvmlMemory*);
+
+    HMODULE nvml = LoadLibraryA("nvml.dll");
+    if (!nvml) return false;
+    auto fn_init = reinterpret_cast<InitFn>(GetProcAddress(nvml, "nvmlInit_v2"));
+    auto fn_shut = reinterpret_cast<ShutFn>(GetProcAddress(nvml, "nvmlShutdown"));
+    auto fn_hdl  = reinterpret_cast<HandleFn>(GetProcAddress(nvml, "nvmlDeviceGetHandleByIndex_v2"));
+    auto fn_mem  = reinterpret_cast<MemFn>(GetProcAddress(nvml, "nvmlDeviceGetMemoryInfo"));
+    bool ok = false;
+    if (fn_init && fn_hdl && fn_mem && fn_init() == 0) {
+        void* dev = nullptr;
+        NvmlMemory mem{};
+        if (fn_hdl(static_cast<unsigned int>(dev_), &dev) == 0 && fn_mem(dev, &mem) == 0) {
+            free_bytes = static_cast<size_t>(mem.free);
+            total_bytes = static_cast<size_t>(mem.total);
+            ok = true;
+        }
+        if (fn_shut) fn_shut();
+    }
+    FreeLibrary(nvml);
+    return ok;
 }
 
 CUdeviceptr CudaBackend::alloc(size_t bytes) {
@@ -395,6 +449,32 @@ CUfunction CudaBackend::get_kernel(const char* name) const {
     auto it = kernels_.find(name);
     if (it == kernels_.end()) throw std::runtime_error(std::string("Missing kernel: ") + name);
     return it->second;
+}
+
+int CudaBackend::get_kernel_num_regs(CUfunction fn) const {
+    int regs = 0;
+    if (g_cu.cuFuncGetAttribute) g_cu.cuFuncGetAttribute(&regs, 4, fn);
+    return regs;
+}
+
+CUevent CudaBackend::create_event() {
+    CUevent ev = nullptr;
+    cu_check(g_cu.cuEventCreate(&ev, 0), "cuEventCreate");
+    return ev;
+}
+
+void CudaBackend::destroy_event(CUevent ev) {
+    if (ev && g_cu.cuEventDestroy_v2) g_cu.cuEventDestroy_v2(ev);
+}
+
+void CudaBackend::record_event(CUevent ev, CUstream s) {
+    cu_check(g_cu.cuEventRecord(ev, s ? s : stream_), "cuEventRecord");
+}
+
+float CudaBackend::elapsed_ms(CUevent start, CUevent end) const {
+    float ms = 0.0f;
+    cu_check(g_cu.cuEventElapsedTime(&ms, start, end), "cuEventElapsedTime");
+    return ms;
 }
 
 void CudaBackend::launch(CUfunction fn,

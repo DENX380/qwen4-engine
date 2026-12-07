@@ -14,11 +14,12 @@
 struct EngineConfig {
     std::string model_path;
     int max_ctx = 4096;
-    int n_threads = 12;
+    int n_threads = 8;
     int gpu_experts_per_layer = -1;
-    int vram_reserve_mb = 1600;
+    int vram_reserve_mb = 1200;
     bool enable_mtp = true;
     int draft_k = 1;
+    bool mtp_shortlist = true;
     bool adaptive_vram_cache = true;
     int mtp_pos_offset = 0;
     bool profile = false;
@@ -242,11 +243,18 @@ private:
     CUdeviceptr d_mtp_h_b_ = 0;
     CUdeviceptr d_logits_ = 0;
     CUdeviceptr d_argmax_ids_ = 0;
+    CUdeviceptr d_argmax_vals_ = 0;
+    CUdeviceptr d_argmax_idxs_ = 0;
+    CUdeviceptr d_mtp_vocab_ids_ = 0;
+    std::vector<int32_t> mtp_vocab_ids_host_;
+    std::vector<uint8_t> mtp_vocab_present_;
+    int mtp_base_vocab_count_ = 0;
+    int mtp_cur_vocab_count_ = 0;
 
     void* h_pinned_block_ = nullptr;
     CUdeviceptr d_pinned_block_ = 0;
-    float* h_x_mailbox_ = nullptr;
-    CUdeviceptr d_x_mailbox_ = 0;
+    BlockQ8K* h_xq8_mailbox_ = nullptr;
+    CUdeviceptr d_xq8_mailbox_ = 0;
     int32_t* h_ids_mailbox_ = nullptr;
     CUdeviceptr d_ids_mailbox_ = 0;
     float* h_w_mailbox_ = nullptr;
@@ -270,6 +278,7 @@ private:
     int32_t signal_seq_ = 0;
     int32_t ple_seq_ = 0;
     int32_t tok_seq_ = 0;
+    size_t mb_xq8_stride_b_ = 0;
     size_t mb_x_stride_f_ = 0;
     size_t mb_id_stride_i_ = 0;
     int n_past_ = 0;
@@ -286,15 +295,20 @@ private:
     double prof_mtp_draft_ms_ = 0.0;
     double prof_mtp_sync_ms_ = 0.0;
     bool prof_active_ = false;
+    bool gpu_prof_printed_ = false;
 
     CUfunction fn_gpu_wait_cpu_ = nullptr;
     CUfunction fn_quant_q8k_ = nullptr;
     CUfunction fn_mv_q4k_ = nullptr;
     CUfunction fn_mv_q4k_b1_ = nullptr;
     CUfunction fn_mv_q4k_b2_ = nullptr;
+    CUfunction fn_mv_q4k_b2_k64_ = nullptr;
     CUfunction fn_mv_q6k_ = nullptr;
     CUfunction fn_mv_q6k_b1_ = nullptr;
+    CUfunction fn_mv_q6k_b1_idx_ = nullptr;
     CUfunction fn_mv_q6k_b2_ = nullptr;
+    CUfunction fn_mv_q6k_b2_k64_ = nullptr;
+    CUfunction fn_mv_f16_ = nullptr;
     CUfunction fn_mv_bf16_ = nullptr;
     CUfunction fn_mv_f32_ = nullptr;
     CUfunction fn_hc_init_ = nullptr;
@@ -302,6 +316,9 @@ private:
     CUfunction fn_silu_quant_ = nullptr;
     CUfunction fn_hc_gate_mean_quant_ = nullptr;
     CUfunction fn_hc_combine_ = nullptr;
+    CUfunction fn_hc_combine_rmsnorm_ = nullptr;
+    CUfunction fn_hc_combine_rmsnorm_pcie_ = nullptr;
+    CUfunction fn_hc_silu_up_gate_mean_ = nullptr;
     CUfunction fn_ple_gate_norm_ = nullptr;
     CUfunction fn_ple_conv_add_ = nullptr;
     CUfunction fn_ple_conv_rb_ = nullptr;
@@ -318,22 +335,32 @@ private:
     CUfunction fn_gqa_attn_ = nullptr;
     CUfunction fn_router_sig_ = nullptr;
     CUfunction fn_sig_only_ = nullptr;
+    CUfunction fn_gpu_moe_gu_b2_ = nullptr;
+    CUfunction fn_gpu_moe_dn_b2_q4k_ = nullptr;
+    CUfunction fn_gpu_moe_dn_b2_q6k_ = nullptr;
     CUfunction fn_gpu_moe_gu_ = nullptr;
     CUfunction fn_gpu_moe_quant_ = nullptr;
     CUfunction fn_gpu_moe_dn_ = nullptr;
     CUfunction fn_mtp_eh_ = nullptr;
+    CUfunction fn_argmax_p1_ = nullptr;
+    CUfunction fn_argmax_p2_ = nullptr;
     CUfunction fn_argmax_ = nullptr;
 
     GpuTensor upload_tensor(const std::string& name);
+    GpuTensor upload_tensor_as_f16(const std::string& name);
     void launch_quant_q8k(CUdeviceptr x, CUdeviceptr out, int K, int x_stride, int B, int use_cv = 0);
     void launch_matvec(const GpuTensor& w, CUdeviceptr x_q8, CUdeviceptr y, int N, int K, int B,
                        float scale_out = 1.0f, int y_stride = -1);
+    void launch_argmax(CUdeviceptr d_logits, CUdeviceptr d_out_ids, CUdeviceptr d_done_flag,
+                       int vocab, int n_out, int done_seq);
     void run_hc_mix(CUdeviceptr res_hc, const GpuTensor& w_norm, const GpuTensor& w_down_inj,
-                    const GpuTensor& w_up, CUdeviceptr out_mixed, CUdeviceptr out_mixed_q8, int B, bool has_inject);
+                    const GpuTensor& w_up, CUdeviceptr out_mixed, CUdeviceptr out_mixed_q8, int B,
+                    bool has_inject, bool skip_rmsnorm = false);
     void run_qsa_attention(LayerGpu& L, int pos0, int B);
     void run_gdn_attention(LayerGpu& L, int B, bool save_snap);
     void run_layer_ffn(LayerGpu& L, int B, bool gpu_only);
-    void enqueue_layer_ffn_pipelined(LayerGpu& L, int il, int B, int seq_id);
+    void enqueue_layer_ffn_pipelined(LayerGpu& L, int il, int B, int seq_id,
+                                     CUdeviceptr next_attn_norm_ptr = 0, CUevent* ev_slots = nullptr);
     void forward_trunk_batch_pipelined(const int32_t* tokens, int B, int pos0,
                                        bool save_mtp_snap, bool all_logits, bool greedy_only,
                                        int32_t* out_argmax_ids);

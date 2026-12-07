@@ -49,11 +49,12 @@ void print_usage() {
         "  --serve [port]        Run OpenAI-compatible HTTP server (default port 8080)\n"
         "  --max-tokens <N>      Max generated tokens (default 128)\n"
         "  --ctx <N>             Context length (default 4096)\n"
-        "  --threads <N>         CPU MoE threads (default 12)\n"
+        "  --threads <N>         CPU MoE threads (default 8)\n"
         "  --gpu-experts <N>     MoE experts pinned in VRAM per layer (-1 = auto fill VRAM)\n"
-        "  --vram-reserve <MB>   VRAM headroom to leave for OS/DWM (default 1600)\n"
+        "  --vram-reserve <MB>   Physical VRAM headroom to keep free (default 1200)\n"
         "  --draft <K>           MTP speculative draft count (default 1, 0 disables MTP)\n"
         "  --no-mtp              Disable MTP speculative decoding\n"
+        "  --no-mtp-shortlist    Evaluate full 248K vocab in MTP draft head\n"
         "  --no-rebal            Disable adaptive hot-expert VRAM promotion\n"
         "  --no-pipeline         Disable single-submission GPU-CPU pipelining\n"
         "  --pretouch            Prefetch CPU-resident MoE weights into RAM on startup\n"
@@ -158,6 +159,7 @@ int main(int argc, char** argv) {
             cfg.enable_mtp = (cfg.draft_k > 0);
         }
         else if (a == "--no-mtp") { cfg.enable_mtp = false; cfg.draft_k = 0; }
+        else if (a == "--no-mtp-shortlist") cfg.mtp_shortlist = false;
         else if (a == "--no-rebal") cfg.adaptive_vram_cache = false;
         else if (a == "--mtp-pos-off" && i + 1 < args.size()) cfg.mtp_pos_offset = std::atoi(args[++i].c_str());
         else if (a == "--hot-profile" && i + 1 < args.size()) cfg.hot_profile_path = args[++i];

@@ -32,6 +32,7 @@ public:
     void shutdown();
 
     void query_mem_info(size_t& free_bytes, size_t& total_bytes) const;
+    bool query_physical_vram(size_t& free_bytes, size_t& total_bytes) const;
     int sm_major() const { return sm_major_; }
     int sm_minor() const { return sm_minor_; }
     const std::string& device_name() const { return dev_name_; }
@@ -55,6 +56,11 @@ public:
     CUstream default_stream() const { return stream_; }
 
     CUfunction get_kernel(const char* name) const;
+    int get_kernel_num_regs(CUfunction fn) const;
+    CUevent create_event();
+    void destroy_event(CUevent ev);
+    void record_event(CUevent ev, CUstream s = nullptr);
+    float elapsed_ms(CUevent start, CUevent end) const;
     void launch(CUfunction fn,
                 uint32_t gx, uint32_t gy, uint32_t gz,
                 uint32_t bx, uint32_t by, uint32_t bz,

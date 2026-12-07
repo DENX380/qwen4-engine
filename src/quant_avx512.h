@@ -20,17 +20,18 @@ struct BlockQ6K {
     int8_t scales[16];
     uint16_t d;
 };
+#pragma pack(pop)
 
-struct BlockQ8K {
-    float d;
+struct alignas(16) BlockQ8K {
     int8_t qs[256];
     int16_t bsums[16];
+    float d;
+    uint32_t pad[3];
 };
-#pragma pack(pop)
 
 static_assert(sizeof(BlockQ4K) == 144, "BlockQ4K size mismatch");
 static_assert(sizeof(BlockQ6K) == 210, "BlockQ6K size mismatch");
-static_assert(sizeof(BlockQ8K) == 292, "BlockQ8K size mismatch");
+static_assert(sizeof(BlockQ8K) == 304, "BlockQ8K size mismatch");
 
 void quantize_row_q8_K_avx512(const float* x, BlockQ8K* y, int n);
 void dequantize_row_q4_K(const BlockQ4K* x, float* y, int n);
@@ -74,6 +75,13 @@ public:
                      int n_tokens,
                      float* out_batch);
 
+    void compute_moe_q8(const CpuLayerMoeWeights& w,
+                        const BlockQ8K* x_q8_batch,
+                        const int32_t* topk_ids,
+                        const float* topk_weights,
+                        int n_tokens,
+                        float* out_batch);
+
     int num_threads() const { return n_threads_; }
 
 private:
@@ -87,13 +95,14 @@ private:
 
     struct Job {
         const CpuLayerMoeWeights* w = nullptr;
+        const BlockQ8K* x_q8_ptr = nullptr;
         int n_tokens = 0;
         int n_unique = 0;
         int phase = 0;
         float* out_batch = nullptr;
     };
 
-    int n_threads_ = 8;
+    int n_threads_ = 12;
     int n_embd_ = 2048;
     int n_ff_exp_ = 512;
     int n_expert_used_ = 8;
@@ -121,4 +130,10 @@ private:
     void worker_loop(int tid);
     void run_phase_work(int tid);
     void dispatch_phase(int phase);
+    void execute_active(const CpuLayerMoeWeights& w,
+                        const BlockQ8K* x_q8_ptr,
+                        const int32_t* topk_ids,
+                        const float* topk_weights,
+                        int n_tokens,
+                        float* out_batch);
 };
