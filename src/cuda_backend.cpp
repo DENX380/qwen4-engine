@@ -202,7 +202,7 @@ bool CudaBackend::compile_or_load_kernels(const std::string& cache_dir) {
     full_src += kCudaKernelsPart5;
 
     uint64_t h = fnv1a_hash(full_src);
-    char fname[128];
+    char fname[1024];
     std::snprintf(fname, sizeof(fname), "%s\\qwen4_sm%d%d_%016llx.cubin",
                   cache_dir.c_str(), sm_major_, sm_minor_, static_cast<unsigned long long>(h));
 

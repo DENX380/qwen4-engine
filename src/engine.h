@@ -6,9 +6,11 @@
 #include "quant_avx512.h"
 #include "tokenizer.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct EngineConfig {
@@ -25,7 +27,8 @@ struct EngineConfig {
     bool profile = false;
     bool pipeline = true;
     bool pretouch = false;
-    std::string hot_profile_path = "qwen4_hot_experts.bin";
+    bool bg_pretouch = true;
+    std::string hot_profile_path;
 };
 
 struct SamplingParams {
@@ -346,6 +349,13 @@ private:
     CUfunction fn_argmax_p2_ = nullptr;
     CUfunction fn_argmax_ = nullptr;
 
+    std::string resolved_hot_profile_path_;
+    bool cold_start_ = false;
+    std::thread bg_pretouch_thread_;
+    std::atomic<bool> bg_pretouch_stop_{false};
+    std::atomic<bool> bg_pretouch_pause_{false};
+    std::atomic<bool> bg_pretouch_done_{false};
+
     GpuTensor upload_tensor(const std::string& name);
     GpuTensor upload_tensor_as_f16(const std::string& name);
     void launch_quant_q8k(CUdeviceptr x, CUdeviceptr out, int K, int x_stride, int B, int use_cv = 0);
@@ -374,5 +384,13 @@ private:
                       bool need_logits, bool greedy_only,
                       CUdeviceptr d_h_out, int32_t* out_argmax_ids);
 
+    void start_bg_pretouch();
+    void stop_bg_pretouch();
+    void bg_pretouch_worker();
+
+    void compute_top_probs(const float* logits, const SamplingParams& sp,
+                           std::vector<std::pair<float, int32_t>>& probs_out);
+    int32_t sample_residual_without(const std::vector<std::pair<float, int32_t>>& probs,
+                                    int32_t exclude_id, uint64_t& rng_state);
     int32_t sample_logits(const float* logits, const SamplingParams& sp, uint64_t& rng_state);
 };

@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "hot_experts_prior.h"
 
 #define NOMINMAX
 #include <windows.h>
@@ -13,6 +14,17 @@
 #include <stdexcept>
 
 namespace {
+
+std::string get_default_cache_dir() {
+    char buf[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH - 32) {
+        std::string dir = std::string(buf, n) + "\\qwen4_engine";
+        CreateDirectoryA(dir.c_str(), nullptr);
+        return dir;
+    }
+    return ".";
+}
 
 inline double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -86,7 +98,11 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
     hp_ = model_.hparams();
     if (!tok_.init(model_.tokenizer_data())) return false;
     if (!ple_cache_.init(model_, 19)) return false;
-    if (!cuda_.init(".")) return false;
+    std::string cache_dir = get_default_cache_dir();
+    if (!cuda_.init(cache_dir)) return false;
+    resolved_hot_profile_path_ = cfg_.hot_profile_path.empty()
+                                     ? (cache_dir + "\\qwen4_hot_experts.bin")
+                                     : cfg_.hot_profile_path;
 
     fn_gpu_wait_cpu_ = cuda_.get_kernel("gpu_wait_cpu_kernel");
     fn_quant_q8k_    = cuda_.get_kernel("quantize_q8k_kernel");
@@ -420,16 +436,31 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
 
     std::vector<uint64_t> prior_hits(static_cast<size_t>(n_main) * hp_.n_expert, 0);
     bool has_prior = false;
-    if (!cfg_.hot_profile_path.empty()) {
-        std::ifstream pf(cfg_.hot_profile_path, std::ios::binary);
-        if (pf) {
-            pf.read(reinterpret_cast<char*>(prior_hits.data()),
-                    static_cast<std::streamsize>(prior_hits.size() * sizeof(uint64_t)));
-            if (pf.gcount() == static_cast<std::streamsize>(prior_hits.size() * sizeof(uint64_t))) {
-                has_prior = true;
-            }
+    bool loaded_disk_prior = false;
+    auto try_load_prior = [&](const std::string& path) -> bool {
+        if (path.empty()) return false;
+        std::ifstream pf(path, std::ios::binary);
+        if (!pf) return false;
+        pf.read(reinterpret_cast<char*>(prior_hits.data()),
+                static_cast<std::streamsize>(prior_hits.size() * sizeof(uint64_t)));
+        return pf.gcount() == static_cast<std::streamsize>(prior_hits.size() * sizeof(uint64_t));
+    };
+    if (try_load_prior(resolved_hot_profile_path_)) {
+        has_prior = true;
+        loaded_disk_prior = true;
+    } else if (cfg_.hot_profile_path.empty() && try_load_prior("qwen4_hot_experts.bin")) {
+        has_prior = true;
+        loaded_disk_prior = true;
+    } else if (n_main == 40 && hp_.n_expert == 256) {
+        for (size_t i = 0; i < prior_hits.size(); ++i) {
+            prior_hits[i] = kDefaultHotExpertsPrior[i];
         }
+        has_prior = true;
     }
+
+    uint64_t total_prior_hits = 0;
+    for (uint64_t v : prior_hits) total_prior_hits += v;
+    cold_start_ = (!loaded_disk_prior || total_prior_hits < 50000ULL);
 
     std::vector<std::vector<int>> chosen_per_layer(n_main);
     int total_gpu_exps = 0;
@@ -449,7 +480,7 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
                           layers_[il].cpu_moe.down_exp_stride;
             for (int e = 0; e < static_cast<int>(hp_.n_expert); ++e) {
                 uint64_t h = prior_hits[static_cast<size_t>(il) * hp_.n_expert + e];
-                layers_[il].expert_hits[e] = h;
+                layers_[il].expert_hits[e] = loaded_disk_prior ? h : (h >> 4);
                 cands.push_back({il, e, eb, static_cast<double>(h) / static_cast<double>(eb)});
             }
         }
@@ -512,6 +543,8 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
 
     if (cfg_.pretouch) {
         pretouch_cpu_experts();
+    } else if (cfg_.bg_pretouch) {
+        start_bg_pretouch();
     }
 
     cuda_.query_mem_info(free_vram, total_vram);
@@ -520,13 +553,14 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
         total_vram = nvml_total;
     }
     load_stats_.load_ms = ms_since(t0);
+    const char* prior_mode = loaded_disk_prior ? "knapsack" : (has_prior ? "builtin-knapsack" : "uniform");
     std::fprintf(stderr,
                  "[qwen4_engine] Loaded on %s (sm_%d%d) in %.1f ms | VRAM used=%.2f/%.2f GB | GPU experts=%d/%d (%s) | MTP=%s(%d) | CPU threads=%d (AVX2+FMA)\n",
                  cuda_.device_name().c_str(), cuda_.sm_major(), cuda_.sm_minor(),
                  load_stats_.load_ms,
                  (total_vram - free_vram) / 1e9, total_vram / 1e9,
                  total_gpu_exps, n_main * static_cast<int>(hp_.n_expert),
-                 has_prior ? "knapsack" : "uniform",
+                 prior_mode,
                  cfg_.enable_mtp ? "ON" : "OFF",
                  mtp_base_vocab_count_,
                  cpu_moe_.num_threads());
@@ -534,6 +568,7 @@ bool Qwen4Engine::init(const EngineConfig& cfg) {
 }
 
 void Qwen4Engine::shutdown() {
+    stop_bg_pretouch();
     cpu_moe_.shutdown();
     for (auto& L : layers_) {
         cuda_.free(L.hc_attn_norm.ptr);
@@ -1517,38 +1552,139 @@ void Qwen4Engine::run_mtp_step(const int32_t* tokens, CUdeviceptr d_h_in, int B,
     }
 }
 
+void Qwen4Engine::start_bg_pretouch() {
+    stop_bg_pretouch();
+    bg_pretouch_stop_.store(false, std::memory_order_release);
+    bg_pretouch_pause_.store(false, std::memory_order_release);
+    bg_pretouch_done_.store(false, std::memory_order_release);
+    bg_pretouch_thread_ = std::thread(&Qwen4Engine::bg_pretouch_worker, this);
+}
+
+void Qwen4Engine::stop_bg_pretouch() {
+    bg_pretouch_stop_.store(true, std::memory_order_release);
+    bg_pretouch_pause_.store(false, std::memory_order_release);
+    if (bg_pretouch_thread_.joinable()) {
+        bg_pretouch_thread_.join();
+    }
+}
+
+void Qwen4Engine::bg_pretouch_worker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    auto fn = reinterpret_cast<PrefetchFn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"));
+    if (!fn) {
+        bg_pretouch_done_.store(true, std::memory_order_release);
+        return;
+    }
+
+    struct ExpItem {
+        int layer;
+        int exp;
+        uint64_t hits;
+    };
+    const int n_main = static_cast<int>(hp_.n_layer);
+    const int n_exp = static_cast<int>(hp_.n_expert);
+    std::vector<ExpItem> items;
+    items.reserve(static_cast<size_t>(n_main) * n_exp);
+    for (int il = 0; il < n_main; ++il) {
+        const auto& L = layers_[il];
+        for (int e = 0; e < n_exp; ++e) {
+            if (!L.cpu_moe.gpu_mask[e]) {
+                items.push_back({il, e, L.expert_hits[e]});
+            }
+        }
+    }
+    std::sort(items.begin(), items.end(), [](const ExpItem& a, const ExpItem& b) {
+        return a.hits > b.hits;
+    });
+
+    constexpr size_t BATCH_EXPS = 32;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> batch;
+    batch.reserve(BATCH_EXPS * 3);
+    for (size_t idx = 0; idx < items.size(); idx += BATCH_EXPS) {
+        if (bg_pretouch_stop_.load(std::memory_order_acquire)) return;
+        while (bg_pretouch_pause_.load(std::memory_order_acquire)) {
+            if (bg_pretouch_stop_.load(std::memory_order_acquire)) return;
+            Sleep(10);
+        }
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys < (3ULL << 30)) {
+            break;
+        }
+        batch.clear();
+        size_t end = std::min(items.size(), idx + BATCH_EXPS);
+        for (size_t i = idx; i < end; ++i) {
+            const auto& cm = layers_[items[i].layer].cpu_moe;
+            uint64_t e = static_cast<uint64_t>(items[i].exp);
+            batch.push_back({const_cast<uint8_t*>(cm.gate_base + e * cm.gate_exp_stride),
+                             static_cast<SIZE_T>(cm.gate_exp_stride)});
+            batch.push_back({const_cast<uint8_t*>(cm.up_base + e * cm.up_exp_stride),
+                             static_cast<SIZE_T>(cm.up_exp_stride)});
+            batch.push_back({const_cast<uint8_t*>(cm.down_base + e * cm.down_exp_stride),
+                             static_cast<SIZE_T>(cm.down_exp_stride)});
+        }
+        if (!batch.empty()) {
+            fn(GetCurrentProcess(), batch.size(), batch.data(), 0);
+        }
+    }
+    bg_pretouch_done_.store(true, std::memory_order_release);
+}
+
 void Qwen4Engine::pretouch_cpu_experts() {
     using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
     auto fn = reinterpret_cast<PrefetchFn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "PrefetchVirtualMemory"));
     if (!fn) return;
-    std::vector<WIN32_MEMORY_RANGE_ENTRY> ranges;
+    struct ExpItem {
+        int layer;
+        int exp;
+        uint64_t hits;
+    };
     const int n_main = static_cast<int>(hp_.n_layer);
     const int n_exp = static_cast<int>(hp_.n_expert);
-    ranges.reserve(static_cast<size_t>(n_main) * 64);
-    auto add_tensor_cpu_ranges = [&](const uint8_t* base, uint64_t stride, const uint8_t* gpu_mask) {
-        int e = 0;
-        while (e < n_exp) {
-            if (gpu_mask[e]) { ++e; continue; }
-            int start = e;
-            while (e < n_exp && !gpu_mask[e]) ++e;
-            WIN32_MEMORY_RANGE_ENTRY ent;
-            ent.VirtualAddress = const_cast<uint8_t*>(base + static_cast<uint64_t>(start) * stride);
-            ent.NumberOfBytes = static_cast<SIZE_T>(static_cast<uint64_t>(e - start) * stride);
-            ranges.push_back(ent);
-        }
-    };
+    std::vector<ExpItem> items;
+    items.reserve(static_cast<size_t>(n_main) * n_exp);
     for (int il = 0; il < n_main; ++il) {
-        const auto& cm = layers_[il].cpu_moe;
-        add_tensor_cpu_ranges(cm.gate_base, cm.gate_exp_stride, cm.gpu_mask);
-        add_tensor_cpu_ranges(cm.up_base, cm.up_exp_stride, cm.gpu_mask);
-        add_tensor_cpu_ranges(cm.down_base, cm.down_exp_stride, cm.gpu_mask);
+        const auto& L = layers_[il];
+        for (int e = 0; e < n_exp; ++e) {
+            if (!L.cpu_moe.gpu_mask[e]) {
+                items.push_back({il, e, L.expert_hits[e]});
+            }
+        }
     }
-    if (!ranges.empty()) {
-        auto tp = std::chrono::steady_clock::now();
-        fn(GetCurrentProcess(), ranges.size(), ranges.data(), 0);
-        std::fprintf(stderr, "[qwen4_engine] Pretouched %zu CPU expert ranges into RAM in %.1f ms\n",
-                     ranges.size(), ms_since(tp));
+    std::sort(items.begin(), items.end(), [](const ExpItem& a, const ExpItem& b) {
+        return a.hits > b.hits;
+    });
+    auto tp = std::chrono::steady_clock::now();
+    constexpr size_t BATCH_EXPS = 256;
+    std::vector<WIN32_MEMORY_RANGE_ENTRY> batch;
+    batch.reserve(BATCH_EXPS * 3);
+    size_t touched_exps = 0;
+    for (size_t idx = 0; idx < items.size(); idx += BATCH_EXPS) {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms) && ms.ullAvailPhys < (2ULL << 30)) {
+            break;
+        }
+        batch.clear();
+        size_t end = std::min(items.size(), idx + BATCH_EXPS);
+        for (size_t i = idx; i < end; ++i) {
+            const auto& cm = layers_[items[i].layer].cpu_moe;
+            uint64_t e = static_cast<uint64_t>(items[i].exp);
+            batch.push_back({const_cast<uint8_t*>(cm.gate_base + e * cm.gate_exp_stride),
+                             static_cast<SIZE_T>(cm.gate_exp_stride)});
+            batch.push_back({const_cast<uint8_t*>(cm.up_base + e * cm.up_exp_stride),
+                             static_cast<SIZE_T>(cm.up_exp_stride)});
+            batch.push_back({const_cast<uint8_t*>(cm.down_base + e * cm.down_exp_stride),
+                             static_cast<SIZE_T>(cm.down_exp_stride)});
+        }
+        if (!batch.empty()) {
+            fn(GetCurrentProcess(), batch.size(), batch.data(), 0);
+            touched_exps += (end - idx);
+        }
     }
+    std::fprintf(stderr, "[qwen4_engine] Pretouched %zu/%zu CPU experts into RAM in %.1f ms\n",
+                 touched_exps, items.size(), ms_since(tp));
 }
 
 void Qwen4Engine::rebalance_vram_experts(int max_swaps_per_layer) {
@@ -1686,6 +1822,74 @@ bool Qwen4Engine::verify_cpu_vs_gpu_moe() {
     return all_ok;
 }
 
+void Qwen4Engine::compute_top_probs(const float* logits, const SamplingParams& sp,
+                                    std::vector<std::pair<float, int32_t>>& probs_out) {
+    const int V = static_cast<int>(hp_.n_vocab);
+    const int K = std::max(1, std::min(sp.top_k > 0 ? sp.top_k : 64, V));
+    probs_out.clear();
+    probs_out.reserve(static_cast<size_t>(K) + 1);
+
+    for (int i = 0; i < V; ++i) {
+        float v = logits[i];
+        if (static_cast<int>(probs_out.size()) < K) {
+            probs_out.emplace_back(v, i);
+            if (static_cast<int>(probs_out.size()) == K) {
+                std::make_heap(probs_out.begin(), probs_out.end(), std::greater<std::pair<float, int32_t>>());
+            }
+        } else if (v > probs_out.front().first) {
+            std::pop_heap(probs_out.begin(), probs_out.end(), std::greater<std::pair<float, int32_t>>());
+            probs_out.back() = {v, i};
+            std::push_heap(probs_out.begin(), probs_out.end(), std::greater<std::pair<float, int32_t>>());
+        }
+    }
+    std::sort(probs_out.begin(), probs_out.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+
+    float inv_t = 1.0f / std::max(sp.temperature, 1e-6f);
+    float mx = probs_out[0].first * inv_t;
+    float sum = 0.0f;
+    for (auto& p : probs_out) {
+        p.first = std::exp(p.first * inv_t - mx);
+        sum += p.first;
+    }
+    float inv_sum = 1.0f / sum;
+    float cum = 0.0f;
+    int cut = static_cast<int>(probs_out.size());
+    for (int i = 0; i < static_cast<int>(probs_out.size()); ++i) {
+        probs_out[i].first *= inv_sum;
+        cum += probs_out[i].first;
+        if (cum >= sp.top_p) {
+            cut = i + 1;
+            break;
+        }
+    }
+    probs_out.resize(static_cast<size_t>(cut));
+    if (cum > 0.0f) {
+        float inv_cum = 1.0f / cum;
+        for (auto& p : probs_out) p.first *= inv_cum;
+    }
+}
+
+int32_t Qwen4Engine::sample_residual_without(const std::vector<std::pair<float, int32_t>>& probs,
+                                             int32_t exclude_id, uint64_t& rng_state) {
+    float rem = 0.0f;
+    int32_t last_valid = probs.empty() ? 0 : probs[0].second;
+    for (const auto& p : probs) {
+        if (p.second != exclude_id) {
+            rem += p.first;
+            last_valid = p.second;
+        }
+    }
+    if (rem <= 1e-7f) return last_valid;
+    float r = rand_uniform01(rng_state) * rem;
+    float acc = 0.0f;
+    for (const auto& p : probs) {
+        if (p.second == exclude_id) continue;
+        acc += p.first;
+        if (r <= acc) return p.second;
+    }
+    return last_valid;
+}
+
 int32_t Qwen4Engine::sample_logits(const float* logits, const SamplingParams& sp, uint64_t& rng_state) {
     const int V = static_cast<int>(hp_.n_vocab);
     if (sp.temperature <= 0.0f) {
@@ -1697,49 +1901,15 @@ int32_t Qwen4Engine::sample_logits(const float* logits, const SamplingParams& sp
         return best;
     }
 
-    const int K = std::max(1, std::min(sp.top_k > 0 ? sp.top_k : 64, V));
-    std::vector<std::pair<float, int32_t>> top;
-    top.reserve(K + 1);
-    float inv_t = 1.0f / sp.temperature;
-
-    for (int i = 0; i < V; ++i) {
-        float v = logits[i] * inv_t;
-        if (static_cast<int>(top.size()) < K) {
-            top.emplace_back(v, i);
-            if (static_cast<int>(top.size()) == K) {
-                std::make_heap(top.begin(), top.end(), std::greater<std::pair<float, int32_t>>());
-            }
-        } else if (v > top.front().first) {
-            std::pop_heap(top.begin(), top.end(), std::greater<std::pair<float, int32_t>>());
-            top.back() = {v, i};
-            std::push_heap(top.begin(), top.end(), std::greater<std::pair<float, int32_t>>());
-        }
-    }
-    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-
-    float mx = top[0].first;
-    float sum = 0.0f;
-    for (auto& p : top) {
-        p.first = std::exp(p.first - mx);
-        sum += p.first;
-    }
-    float cum = 0.0f;
-    int cut = static_cast<int>(top.size());
-    for (int i = 0; i < static_cast<int>(top.size()); ++i) {
-        top[i].first /= sum;
-        cum += top[i].first;
-        if (cum >= sp.top_p) {
-            cut = i + 1;
-            break;
-        }
-    }
-    float r = rand_uniform01(rng_state) * cum;
+    std::vector<std::pair<float, int32_t>> probs;
+    compute_top_probs(logits, sp, probs);
+    float r = rand_uniform01(rng_state);
     float acc = 0.0f;
-    for (int i = 0; i < cut; ++i) {
-        acc += top[i].first;
-        if (r <= acc) return top[i].second;
+    for (const auto& p : probs) {
+        acc += p.first;
+        if (r <= acc) return p.second;
     }
-    return top[cut - 1].second;
+    return probs.back().second;
 }
 
 std::string Qwen4Engine::generate(const std::string& prompt,
@@ -1749,6 +1919,12 @@ std::string Qwen4Engine::generate(const std::string& prompt,
                                   const std::function<void(const std::string&)>& on_token,
                                   GenStats& stats,
                                   const std::string& system_prompt) {
+    struct PauseBgGuard {
+        std::atomic<bool>& flag;
+        explicit PauseBgGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+        ~PauseBgGuard() { flag.store(false, std::memory_order_release); }
+    } bg_pause_guard(bg_pretouch_pause_);
+
     stats = GenStats{};
     stats.load_ms = load_stats_.load_ms;
     stat_vram_hits_ = 0;
@@ -1767,7 +1943,7 @@ std::string Qwen4Engine::generate(const std::string& prompt,
 
     const bool greedy = (sp.temperature <= 0.0f);
     const int hc_dim = static_cast<int>(hp_.hc_count * hp_.n_embd);
-    const bool use_mtp = cfg_.enable_mtp && cfg_.draft_k > 0 && greedy;
+    const bool use_mtp = cfg_.enable_mtp && cfg_.draft_k > 0;
 
     if (use_mtp && cfg_.mtp_shortlist && d_mtp_vocab_ids_) {
         const int max_cap = std::min(static_cast<int>(hp_.n_vocab), mtp_base_vocab_count_ + 4096);
@@ -1827,7 +2003,7 @@ std::string Qwen4Engine::generate(const std::string& prompt,
     stats.prefill_ms = ms_since(t_prefill);
 
     if (cfg_.adaptive_vram_cache) {
-        rebalance_vram_experts(6);
+        rebalance_vram_experts(cold_start_ ? 16 : 6);
     }
 
     std::string output;
@@ -1905,11 +2081,38 @@ std::string Qwen4Engine::generate(const std::string& prompt,
             if (prof_active_) prof_mtp_draft_ms_ += ms_since(td0);
 
             int B = 1 + n_draft;
-            forward_trunk_batch(verify_toks, B, n_past_, true, true, true, verify_out);
+            forward_trunk_batch(verify_toks, B, n_past_, true, true, greedy, greedy ? verify_out : nullptr);
 
             int n_accept = 0;
-            while (n_accept < n_draft && verify_out[n_accept] == verify_toks[n_accept + 1]) {
-                ++n_accept;
+            int32_t final_tok = 0;
+            if (greedy) {
+                while (n_accept < n_draft && verify_out[n_accept] == verify_toks[n_accept + 1]) {
+                    ++n_accept;
+                }
+                final_tok = verify_out[n_accept];
+            } else {
+                const int V = static_cast<int>(hp_.n_vocab);
+                std::vector<std::pair<float, int32_t>> probs;
+                bool rejected = false;
+                for (int d = 0; d < n_draft; ++d) {
+                    compute_top_probs(logits_host_.data() + static_cast<size_t>(d) * V, sp, probs);
+                    int32_t dt = verify_toks[d + 1];
+                    float p_dt = 0.0f;
+                    for (const auto& kv : probs) {
+                        if (kv.second == dt) { p_dt = kv.first; break; }
+                    }
+                    float u = rand_uniform01(rng_state);
+                    if (u < p_dt) {
+                        ++n_accept;
+                    } else {
+                        final_tok = sample_residual_without(probs, dt, rng_state);
+                        rejected = true;
+                        break;
+                    }
+                }
+                if (!rejected) {
+                    final_tok = sample_logits(logits_host_.data() + static_cast<size_t>(n_draft) * V, sp, rng_state);
+                }
             }
             for (int d = 0; d < n_draft && d < 8; ++d) {
                 ++stats.mtp_depth_total[d];
@@ -1934,7 +2137,6 @@ std::string Qwen4Engine::generate(const std::string& prompt,
                     break;
                 }
             }
-            int32_t final_tok = verify_out[n_accept];
             if (cfg_.mtp_shortlist && d_mtp_vocab_ids_ && final_tok >= 0 &&
                 final_tok < static_cast<int32_t>(hp_.n_vocab) && !mtp_vocab_present_[final_tok]) {
                 const int max_cap = std::min(static_cast<int>(hp_.n_vocab), mtp_base_vocab_count_ + 4096);
@@ -1981,8 +2183,9 @@ std::string Qwen4Engine::generate(const std::string& prompt,
     stats.ple_misses = ple_cache_.misses() - ple_m0;
 
     if (cfg_.adaptive_vram_cache) {
-        rebalance_vram_experts(8);
-        if (!cfg_.hot_profile_path.empty()) save_hot_profile(cfg_.hot_profile_path);
+        rebalance_vram_experts(cold_start_ ? 24 : 8);
+        cold_start_ = false;
+        if (!resolved_hot_profile_path_.empty()) save_hot_profile(resolved_hot_profile_path_);
     }
     return output;
 }

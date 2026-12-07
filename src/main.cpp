@@ -57,11 +57,12 @@ void print_usage() {
         "  --no-mtp-shortlist    Evaluate full 248K vocab in MTP draft head\n"
         "  --no-rebal            Disable adaptive hot-expert VRAM promotion\n"
         "  --no-pipeline         Disable single-submission GPU-CPU pipelining\n"
-        "  --pretouch            Prefetch CPU-resident MoE weights into RAM on startup\n"
-        "  --hot-profile <path>  Path to expert hotness profile (default qwen4_hot_experts.bin)\n"
+        "  --pretouch            Block on startup until CPU-resident MoE weights are prefetched into RAM\n"
+        "  --no-pretouch         Disable automatic background RAM prefetch\n"
+        "  --hot-profile <path>  Path to expert hotness profile (default %LOCALAPPDATA%\\qwen4_engine\\qwen4_hot_experts.bin)\n"
         "  --profile             Print per-stage ms/tok profiling breakdown\n"
         "  --verify-moe          Run CPU vs GPU MoE numerical exactness self-test\n"
-        "  --temp <F>            Temperature (default 0.0 = greedy)\n"
+        "  --temp <F>            Temperature (default 0.0 = greedy; MTP works at any temp)\n"
         "  --top-k <N>           Top-K sampling (default 20)\n"
         "  --top-p <F>           Top-P sampling (default 0.95)\n"
         "  --think               Enable Qwen4 thinking mode\n"
@@ -124,6 +125,7 @@ int main(int argc, char** argv) {
     EngineConfig cfg;
     SamplingParams sp;
     sp.max_tokens = 128;
+    bool max_tokens_set = false;
 
     std::string prompt;
     bool use_chat = true;
@@ -149,7 +151,7 @@ int main(int argc, char** argv) {
             serve = true;
             if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') port = std::atoi(args[++i].c_str());
         }
-        else if (a == "--max-tokens" && i + 1 < args.size()) sp.max_tokens = std::atoi(args[++i].c_str());
+        else if (a == "--max-tokens" && i + 1 < args.size()) { sp.max_tokens = std::atoi(args[++i].c_str()); max_tokens_set = true; }
         else if (a == "--ctx" && i + 1 < args.size()) cfg.max_ctx = std::atoi(args[++i].c_str());
         else if (a == "--threads" && i + 1 < args.size()) cfg.n_threads = std::atoi(args[++i].c_str());
         else if (a == "--gpu-experts" && i + 1 < args.size()) cfg.gpu_experts_per_layer = std::atoi(args[++i].c_str());
@@ -165,6 +167,7 @@ int main(int argc, char** argv) {
         else if (a == "--hot-profile" && i + 1 < args.size()) cfg.hot_profile_path = args[++i];
         else if (a == "--no-pipeline") cfg.pipeline = false;
         else if (a == "--pretouch") cfg.pretouch = true;
+        else if (a == "--no-pretouch") { cfg.pretouch = false; cfg.bg_pretouch = false; }
         else if (a == "--verify-moe") verify_moe = true;
         else if (a == "--profile") cfg.profile = true;
         else if (a == "--temp" && i + 1 < args.size()) sp.temperature = static_cast<float>(std::atof(args[++i].c_str()));
@@ -189,7 +192,8 @@ int main(int argc, char** argv) {
         }
 
         if (interactive || prompt.empty()) {
-            std::printf("\nInteractive Qwen4-35B-A3B ready. Type 'exit' to quit.\n");
+            if (!max_tokens_set) sp.max_tokens = 1024;
+            std::printf("\nInteractive Qwen4-35B-A3B ready (max_tokens=%d, background RAM warmup active). Type 'exit' to quit.\n", sp.max_tokens);
             std::string line;
             while (true) {
                 std::printf("\n> ");

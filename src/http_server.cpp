@@ -172,9 +172,15 @@ int run_http_server(Qwen4Engine& engine, int port, bool default_think) {
         }
 
         std::string body = req.substr(header_end + 4);
+        if (req.find("OPTIONS ") == 0) {
+            std::string resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            send_all(cli, resp);
+            closesocket(cli);
+            continue;
+        }
         if (req.find("GET /v1/models") == 0) {
             std::string json = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4:35b-a3b\",\"object\":\"model\"}]}";
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::string resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nContent-Length: " +
                                std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
             send_all(cli, resp);
             closesocket(cli);
@@ -188,13 +194,18 @@ int run_http_server(Qwen4Engine& engine, int port, bool default_think) {
         sp.temperature = static_cast<float>(extract_json_number(body, "temperature", 0.0));
         sp.top_p = static_cast<float>(extract_json_number(body, "top_p", 0.95));
         sp.top_k = static_cast<int>(extract_json_number(body, "top_k", 20));
-        sp.max_tokens = static_cast<int>(extract_json_number(body, "max_tokens", 512));
+        sp.max_tokens = static_cast<int>(extract_json_number(body, "max_tokens", 1024));
+        if (body.find("\"seed\"") != std::string::npos) {
+            sp.seed = static_cast<uint64_t>(extract_json_number(body, "seed", 42.0));
+        } else if (sp.temperature > 0.0f) {
+            sp.seed = static_cast<uint64_t>(GetTickCount64()) ^ reinterpret_cast<uintptr_t>(&sp);
+        }
         bool stream = extract_json_bool(body, "stream", false);
         bool think = extract_json_bool(body, "think", default_think);
 
         GenStats st;
         if (stream) {
-            std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            std::string hdr = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
             send_all(cli, hdr);
             engine.generate(prompt, sp, true, think, [&](const std::string& tok) {
                 std::string chunk = "data: {\"id\":\"qwen4\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
@@ -211,7 +222,7 @@ int run_http_server(Qwen4Engine& engine, int port, bool default_think) {
                           st.prompt_tokens, st.generated_tokens, st.prefill_ms, st.decode_ms, tps);
             std::string json = "{\"id\":\"qwen4\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
                                json_escape(text) + "\"},\"finish_reason\":\"stop\"}]," + std::string(stats_buf) + "}";
-            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::string resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/json\r\nContent-Length: " +
                                std::to_string(json.size()) + "\r\nConnection: close\r\n\r\n" + json;
             send_all(cli, resp);
         }

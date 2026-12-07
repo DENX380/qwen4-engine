@@ -4,6 +4,7 @@ High-speed native C++20 + AVX2/FMA + CUDA (`sm_86`, NVRTC JIT) hybrid inference 
 
 ## Key Features
 
+- **Zero-Config Out-of-the-Box Launch:** Just double-click `qwen4_engine.exe` from any folder. Compiled `sm_86` CUBINs and adaptive `qwen4_hot_experts.bin` live cleanly in `%LOCALAPPDATA%\qwen4_engine\`, backed by a built-in 40×256 hot-expert prior table (immediate 65–72% VRAM hit rate on first run) and automatic non-blocking background RAM warmup (hot experts prefetched first, pauses automatically during generation and guards free RAM headroom).
 - **Zero-dependency CUDA via `nvcuda.dll` + NVRTC JIT + NVML:** Compiles native `sm_86` CUBIN kernels at first launch and caches them on disk — no full CUDA Toolkit installation required. Uses `nvml.dll` to measure true physical VRAM headroom and prevent WDDM shared-RAM paging.
 - **Direct NVMe PLE Cache (`14.08 GB` bypassed from RAM):** Leaves `per_layer_token_embd.weight` completely unmapped from OS page cache and reads only the 16 active `Q5_0` rows/token via overlapped unbuffered NVMe I/O (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`) + 48 MB direct-mapped RAM cache, prefetched asynchronously before Layer 0.
 - **Global Knapsack Hot-Expert VRAM Cache:** Places 100% of dense weights across all 40 layers, `output.weight`, and the entire MTP Layer 40 (dense + all 256 experts) in VRAM, then packs the remaining VRAM with the highest `hits/bytes` MoE experts across layers (persisted in `qwen4_hot_experts.bin` and rebalanced adaptively).
@@ -17,7 +18,7 @@ High-speed native C++20 + AVX2/FMA + CUDA (`sm_86`, NVRTC JIT) hybrid inference 
   - Register-resident Gated DeltaNet state recurrence (`512` threads, `float m[32]` in registers) with fused Q/K L2-normalization (`0.195 ms/layer`).
   - Fused Hyper-Connections (`hc_silu_up_gate_mean`, single-read PCIe `hc_combine_rmsnorm_quant_pcie`), Qwen Sparse Attention (QSA), and Layer-1 PLE dilated convolution.
 - **Zero-`vpmulld` AVX2 + FMA CPU MoE Pool:** Multiplies quantized scales directly inside `vpmaddwd`, uses 2-row sequential streaming microkernels + AVX2 vectorized SiLU (`fast_exp_avx2`), zero-syscall futex wake, and physical-core pinning (`--threads 8` saturates DDR4-3200 with zero SMT contention).
-- **Lossless MTP Speculative Decoding (`blk.40` + 62K Vocab Shortlist):** Built-in Multi-Token Prediction draft head running entirely in VRAM with exact O(1) KV/conv/GDN rollback (`~78–84%` acceptance rate) and a lossless dynamically updated 62K vocabulary shortlist for the draft LM head (`0.83 ms/tok`, full 248K exact verification on trunk).
+- **Lossless MTP Speculative Decoding at Any Temperature (`blk.40` + 62K Vocab Shortlist):** Built-in Multi-Token Prediction draft head running entirely in VRAM with exact O(1) KV/conv/GDN rollback (`~78–84%` acceptance rate at greedy, `~63–81%` via exact rejection sampling at `temperature > 0`) and a lossless dynamically updated 62K vocabulary shortlist for the draft LM head (`0.83 ms/tok`, full 248K exact verification on trunk).
 - **OpenAI-Compatible HTTP/SSE Server + UTF-8 CLI:** Auto-discovers Ollama's `qwen4:35b-a3b` GGUF blob and exposes `/v1/models` and `/v1/chat/completions` (`stream: true/false`).
 
 ## Benchmarks
@@ -26,12 +27,12 @@ Measured on **Intel Core i9-11900F + 32 GB DDR4-3200 + NVIDIA RTX 3050 8 GB + NV
 
 | Benchmark | Ollama `0.40.21` | `qwen4_engine` | Speedup |
 |---|---:|---:|---:|
-| Cold model load | 24.24 s | **1.84 – 1.95 s** | **12.5× – 13.2×** |
-| English BST (warm, ~1339 GPU experts)* | 24.71 tok/s | **63.05 tok/s** (`15.86 ms/tok`) | **2.55×** |
-| Unseen Russian prompt (160 tok, `--pretouch`)* | — | **41.49 tok/s** (2nd run, 60.1% VRAM hits) | — |
+| Cold model load | 24.24 s | **1.84 – 2.20 s** | **11× – 13.2×** |
+| English BST (warm) | 24.71 tok/s | **49.5 – 63.05 tok/s** | **2.0× – 2.55×** |
+| Russian Quicksort (160 tok, zero flags) | — | **40.61 tok/s** (1st) / **53.77 tok/s** (2nd, 99.8 tok/s prefill) | — |
+| Interactive double-click (366–739 tok, Russian + English) | — | **42.1 – 42.8 tok/s** (1st prompt, 70.8% VRAM hits) | — |
+| Stochastic sampling (`--temp 0.6`, lossless MTP) | — | **42.4 – 48.2 tok/s** (80–81% MTP acceptance) | — |
 | `output.weight` LM head (`417 MB Q6_K`) | — | **2.08 ms** (`200.5 GB/s`, 89.5% peak) | — |
-
-*\*Measured with ~5.86 GB free VRAM (~1339 GPU experts / 65.1% VRAM hits); on a clean 8 GB GPU (~1750+ GPU experts / 75%+ hits), throughput scales even higher.*
 
 ## Requirements
 
@@ -75,12 +76,13 @@ Outputs `build\qwen4_engine.exe`.
 | `--prompt-file <path>` | — | Read UTF-8 prompt from file |
 | `--interactive` | off | Interactive UTF-8 console chat |
 | `--serve [port]` | `8080` | Run OpenAI-compatible HTTP server |
-| `--pretouch` | off | Prefetch CPU-resident MoE weights into RAM via `PrefetchVirtualMemory` |
+| `--pretouch` | off | Block on startup until CPU-resident MoE weights are prefetched into RAM |
+| `--no-pretouch` | off | Disable automatic background RAM warmup |
 | `--threads <N>` | `8` | CPU MoE worker threads (physical cores) |
 | `--vram-reserve <MB>` | `1200` | Physical VRAM headroom reserved for OS/WDDM (via NVML) |
 | `--draft <K>` | `1` | MTP speculative draft length (`0` disables MTP) |
 | `--no-mtp-shortlist` | off | Evaluate full 248K vocab in MTP draft head instead of 62K shortlist |
 | `--think` | off | Enable Qwen4 `<think>` reasoning mode |
-| `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy + MTP) |
+| `--temp <F>` | `0.0` | Sampling temperature (`0.0` = greedy; lossless MTP works at any temp) |
 | `--profile` | off | Print per-stage `ms/tok` latency breakdown + CUDA-event GPU X-Ray |
 | `--verify-moe` | off | Verify AVX2 CPU MoE matches CUDA GPU MoE |
