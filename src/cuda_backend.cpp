@@ -26,6 +26,7 @@ struct CudaApi {
     CUresult (*cuDeviceGetAttribute)(int*, int, int) = nullptr;
     CUresult (*cuCtxCreate_v2)(CUcontext*, unsigned int, int) = nullptr;
     CUresult (*cuCtxDestroy_v2)(CUcontext) = nullptr;
+    CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     CUresult (*cuMemGetInfo_v2)(size_t*, size_t*) = nullptr;
     CUresult (*cuMemAlloc_v2)(CUdeviceptr*, size_t) = nullptr;
     CUresult (*cuMemFree_v2)(CUdeviceptr) = nullptr;
@@ -145,6 +146,7 @@ bool CudaBackend::init(const std::string& cache_dir) {
     ok &= load_sym(cu, "cuDeviceGetAttribute", g_cu.cuDeviceGetAttribute);
     ok &= load_sym(cu, "cuCtxCreate_v2", g_cu.cuCtxCreate_v2);
     ok &= load_sym(cu, "cuCtxDestroy_v2", g_cu.cuCtxDestroy_v2);
+    ok &= load_sym(cu, "cuCtxSetCurrent", g_cu.cuCtxSetCurrent);
     ok &= load_sym(cu, "cuMemGetInfo_v2", g_cu.cuMemGetInfo_v2);
     ok &= load_sym(cu, "cuMemAlloc_v2", g_cu.cuMemAlloc_v2);
     ok &= load_sym(cu, "cuMemFree_v2", g_cu.cuMemFree_v2);
@@ -443,6 +445,12 @@ void CudaBackend::flush_stream(CUstream s) {
 
 void CudaBackend::sync_stream(CUstream s) {
     cu_check(g_cu.cuStreamSynchronize(s ? s : stream_), "cuStreamSynchronize");
+}
+
+void CudaBackend::bind_context() {
+    if (ctx_ && g_cu.cuCtxSetCurrent) {
+        cu_check(g_cu.cuCtxSetCurrent(ctx_), "cuCtxSetCurrent");
+    }
 }
 
 CUfunction CudaBackend::get_kernel(const char* name) const {

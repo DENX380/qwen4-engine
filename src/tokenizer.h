@@ -6,6 +6,11 @@
 #include <unordered_map>
 #include <vector>
 
+struct ChatMessage {
+    std::string role;
+    std::string content;
+};
+
 class Qwen4Tokenizer {
 public:
     bool init(const TokenizerData& data);
@@ -17,6 +22,8 @@ public:
     std::string format_chat(const std::string& user_msg,
                             const std::string& system_msg = "",
                             bool enable_thinking = false) const;
+    std::string format_messages(const std::vector<ChatMessage>& messages,
+                                bool enable_thinking = false) const;
 
     int32_t eos_id() const { return eos_id_; }
     int32_t pad_id() const { return pad_id_; }

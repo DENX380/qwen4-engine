@@ -88,6 +88,17 @@ public:
                          GenStats& stats,
                          const std::string& system_prompt = "");
 
+    std::string generate_messages(const std::vector<ChatMessage>& messages,
+                                  const SamplingParams& sp,
+                                  bool enable_thinking,
+                                  const std::function<bool(const std::string&)>& on_token,
+                                  GenStats& stats);
+
+    std::string generate_formatted(const std::string& formatted,
+                                   const SamplingParams& sp,
+                                   const std::function<bool(const std::string&)>& on_token,
+                                   GenStats& stats);
+
     void pretouch_cpu_experts();
 
     void rebalance_vram_experts(int max_swaps_per_layer = 8);
@@ -97,6 +108,7 @@ public:
     const Qwen4Tokenizer& tokenizer() const { return tok_; }
     const ModelHParams& hparams() const { return hp_; }
     const GenStats& load_stats() const { return load_stats_; }
+    int max_ctx() const { return cfg_.max_ctx; }
 
 private:
     static constexpr int MAX_STEP_BATCH = 8;

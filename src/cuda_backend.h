@@ -53,6 +53,7 @@ public:
 
     void flush_stream(CUstream s = nullptr);
     void sync_stream(CUstream s = nullptr);
+    void bind_context();
     CUstream default_stream() const { return stream_; }
 
     CUfunction get_kernel(const char* name) const;

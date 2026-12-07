@@ -1919,12 +1919,37 @@ std::string Qwen4Engine::generate(const std::string& prompt,
                                   const std::function<void(const std::string&)>& on_token,
                                   GenStats& stats,
                                   const std::string& system_prompt) {
+    std::string formatted = use_chat_template ? tok_.format_chat(prompt, system_prompt, enable_thinking) : prompt;
+    std::function<bool(const std::string&)> cb;
+    if (on_token) {
+        cb = [&on_token](const std::string& tok) {
+            on_token(tok);
+            return true;
+        };
+    }
+    return generate_formatted(formatted, sp, cb, stats);
+}
+
+std::string Qwen4Engine::generate_messages(const std::vector<ChatMessage>& messages,
+                                           const SamplingParams& sp,
+                                           bool enable_thinking,
+                                           const std::function<bool(const std::string&)>& on_token,
+                                           GenStats& stats) {
+    std::string formatted = tok_.format_messages(messages, enable_thinking);
+    return generate_formatted(formatted, sp, on_token, stats);
+}
+
+std::string Qwen4Engine::generate_formatted(const std::string& formatted,
+                                            const SamplingParams& sp,
+                                            const std::function<bool(const std::string&)>& on_token,
+                                            GenStats& stats) {
     struct PauseBgGuard {
         std::atomic<bool>& flag;
         explicit PauseBgGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
         ~PauseBgGuard() { flag.store(false, std::memory_order_release); }
     } bg_pause_guard(bg_pretouch_pause_);
 
+    cuda_.bind_context();
     stats = GenStats{};
     stats.load_ms = load_stats_.load_ms;
     stat_vram_hits_ = 0;
@@ -1933,9 +1958,12 @@ std::string Qwen4Engine::generate(const std::string& prompt,
     uint64_t ple_m0 = ple_cache_.misses();
     uint64_t rng_state = sp.seed;
 
-    std::string formatted = use_chat_template ? tok_.format_chat(prompt, system_prompt, enable_thinking) : prompt;
     std::vector<int32_t> prompt_ids = tok_.encode(formatted, true);
     if (prompt_ids.empty()) return "";
+    const int max_prompt_toks = std::max(16, cfg_.max_ctx - 32);
+    if (static_cast<int>(prompt_ids.size()) > max_prompt_toks) {
+        prompt_ids.erase(prompt_ids.begin(), prompt_ids.end() - max_prompt_toks);
+    }
 
     reset_state();
     const int n_prompt = static_cast<int>(prompt_ids.size());
@@ -2011,8 +2039,8 @@ std::string Qwen4Engine::generate(const std::string& prompt,
         if (tid == tok_.eos_id() || tid == tok_.im_end_id()) return false;
         std::string piece = tok_.decode_token(tid);
         output += piece;
-        if (on_token) on_token(piece);
         ++stats.generated_tokens;
+        if (on_token && !on_token(piece)) return false;
         return stats.generated_tokens < sp.max_tokens;
     };
 

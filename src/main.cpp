@@ -126,6 +126,7 @@ int main(int argc, char** argv) {
     SamplingParams sp;
     sp.max_tokens = 128;
     bool max_tokens_set = false;
+    bool ctx_set = false;
 
     std::string prompt;
     bool use_chat = true;
@@ -152,7 +153,7 @@ int main(int argc, char** argv) {
             if (i + 1 < args.size() && !args[i + 1].empty() && args[i + 1][0] != '-') port = std::atoi(args[++i].c_str());
         }
         else if (a == "--max-tokens" && i + 1 < args.size()) { sp.max_tokens = std::atoi(args[++i].c_str()); max_tokens_set = true; }
-        else if (a == "--ctx" && i + 1 < args.size()) cfg.max_ctx = std::atoi(args[++i].c_str());
+        else if (a == "--ctx" && i + 1 < args.size()) { cfg.max_ctx = std::atoi(args[++i].c_str()); ctx_set = true; }
         else if (a == "--threads" && i + 1 < args.size()) cfg.n_threads = std::atoi(args[++i].c_str());
         else if (a == "--gpu-experts" && i + 1 < args.size()) cfg.gpu_experts_per_layer = std::atoi(args[++i].c_str());
         else if (a == "--vram-reserve" && i + 1 < args.size()) cfg.vram_reserve_mb = std::atoi(args[++i].c_str());
@@ -175,6 +176,10 @@ int main(int argc, char** argv) {
         else if (a == "--top-p" && i + 1 < args.size()) sp.top_p = static_cast<float>(std::atof(args[++i].c_str()));
         else if (a == "--think") enable_thinking = true;
         else if (a == "--repeat" && i + 1 < args.size()) repeat = std::max(1, std::atoi(args[++i].c_str()));
+    }
+
+    if (serve && !ctx_set) {
+        cfg.max_ctx = 8192;
     }
 
     try {

@@ -61,7 +61,10 @@ Outputs `build\qwen4_engine.exe`.
 .\build\qwen4_engine.exe --prompt "Explain what a binary search tree is." --max-tokens 128 --profile
 
 # OpenAI-compatible HTTP server (usable in Unsloth Studio, Open WebUI, etc.)
-.\build\qwen4_engine.exe --serve 8080 --pretouch
+.\build\qwen4_engine.exe --serve 8080
+
+# One-click launcher: starts Qwen4 Engine server (port 8080) + opens Unsloth Studio
+.\start_unsloth_qwen4.bat
 
 # CPU vs GPU MoE numerical exactness self-test
 .\build\qwen4_engine.exe --verify-moe

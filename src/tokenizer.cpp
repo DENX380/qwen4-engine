@@ -348,3 +348,22 @@ std::string Qwen4Tokenizer::format_chat(const std::string& user_msg,
     if (!enable_thinking) s += "</think>";
     return s;
 }
+
+std::string Qwen4Tokenizer::format_messages(const std::vector<ChatMessage>& messages,
+                                            bool enable_thinking) const {
+    std::string s;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        std::string role = messages[i].role;
+        if (role == "developer") role = "system";
+        if (role.empty()) role = "user";
+        bool is_last_assistant = (i + 1 == messages.size() && role == "assistant");
+        if (is_last_assistant) {
+            s += "<|im_start|>assistant\n" + messages[i].content;
+            return s;
+        }
+        s += "<|im_start|>" + role + "\n" + messages[i].content + "<|im_end|>\n";
+    }
+    s += "<|im_start|>assistant\n<think>";
+    if (!enable_thinking) s += "</think>";
+    return s;
+}
